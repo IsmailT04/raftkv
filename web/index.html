@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raftkv: Raft consensus, visualized</title>
+<meta name="description" content="A Raft-replicated key-value store written in Go, with an interactive visualizer. Crash nodes, partition the network and watch the cluster recover.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="loading" id="loading">booting cluster…</div>
+
+<header>
+  <div class="brand">
+    <h1>raft<span>kv</span></h1>
+    <p>a linearizable key-value store on Raft, written in Go</p>
+  </div>
+  <span class="badge" id="mode">-</span>
+  <div class="controls">
+    <select id="size" title="Cluster size">
+      <option value="3">3 nodes</option>
+      <option value="5" selected>5 nodes</option>
+      <option value="7">7 nodes</option>
+    </select>
+    <select id="speed" title="Timing">
+      <option value="visual" selected>slow-motion</option>
+      <option value="fast">real-time</option>
+    </select>
+    <button class="btn" id="reset">Reset cluster</button>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="stage">
+    <h2>Cluster <span class="spacer"></span><span id="leaderInfo" style="text-transform:none;letter-spacing:0">electing…</span></h2>
+    <svg id="svg" viewBox="0 0 600 560" role="img" aria-label="Cluster diagram"></svg>
+    <div class="legend">
+      <span><i style="background:var(--leader)"></i>leader</span>
+      <span><i style="background:var(--candidate)"></i>candidate</span>
+      <span><i style="background:var(--follower)"></i>follower</span>
+      <span><i style="background:var(--vote)"></i>RequestVote</span>
+      <span><i style="background:var(--append)"></i>AppendEntries</span>
+      <span><i style="background:var(--heartbeat)"></i>heartbeat</span>
+      <span><i style="background:var(--bad)"></i>dropped</span>
+      <span style="margin-left:auto">ring = election timeout · click a node</span>
+    </div>
+  </section>
+
+  <div id="side">
+    <section class="panel">
+      <h2>Node <span id="nodeTitle" style="text-transform:none">-</span><span class="spacer"></span>
+        <button class="btn danger" id="crashBtn">Crash</button>
+        <button class="btn good" id="restartBtn">Restart</button>
+      </h2>
+      <div class="body" id="nodeBody"><p class="empty">Select a node.</p></div>
+    </section>
+
+    <section class="panel">
+      <h2>Client</h2>
+      <div class="body">
+        <form class="console-form" id="opForm" autocomplete="off">
+          <select id="op">
+            <option value="put">PUT</option>
+            <option value="get">GET</option>
+            <option value="cas">CAS</option>
+            <option value="delete">DELETE</option>
+          </select>
+          <input type="text" id="key" placeholder="key" value="city">
+          <input type="text" id="value" placeholder="value" value="Antalya">
+          <input type="text" id="expected" class="wide" placeholder="CAS expected value (empty = key must not exist)" hidden>
+          <select id="target" class="full" title="Which node the client contacts">
+            <option value="">smart client (follow leader)</option>
+          </select>
+          <button class="btn primary full" type="submit">Send <kbd>↵</kbd></button>
+        </form>
+        <ul id="history"></ul>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Chaos</h2>
+      <div class="body">
+        <div class="row">
+          <button class="btn danger" id="crashLeader">Crash leader</button>
+          <button class="btn" id="isolateLeader">Isolate leader</button>
+          <button class="btn" id="splitBrain">Split minority / majority</button>
+          <button class="btn good" id="heal">Heal network</button>
+          <button class="btn good" id="restartAll">Restart all</button>
+        </div>
+        <div class="row">
+          <div class="slider"><span>packet loss</span><input type="range" id="drop" min="0" max="50" value="0"><span id="dropVal">0%</span></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" id="logs">
+    <h2>Replicated logs <span class="spacer"></span><span style="text-transform:none;letter-spacing:0;font-weight:400">colour = term · dashed = not yet committed · underline = leader no-op</span></h2>
+    <div class="log-wrap"><table class="log-table" id="logTable"></table></div>
+    <h2 style="border-top:1px solid var(--line)">What just happened</h2>
+    <ul id="feed"></ul>
+  </section>
+</main>
+
+<footer>
+  Built by <a href="https://ismailt04.github.io">İsmail Temüroğlu</a>.
+  <span id="runtimeNote"></span>
+  <a href="https://github.com/ismailt04/raftkv">Source on GitHub</a>.
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>
