@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +29,8 @@ type nodeServer struct {
 	raft  *raft.Raft
 	store *kv.Store
 	addrs map[string]string // every member's base URL, including self
+	mux   *http.ServeMux
+	stop  func()
 }
 
 func runNode(args []string) {
@@ -38,6 +41,7 @@ func runNode(args []string) {
 	peersFlag := fs.String("peers", "", "comma-separated id=url list of the other members")
 	dataDir := fs.String("data", "./data", "directory for persistent Raft state")
 	verbose := fs.Bool("v", false, "log Raft events")
+	snapEvery := fs.Uint64("snapshot-every", 1000, "snapshot the state machine every N applied entries (0 = never)")
 	must(fs.Parse(args))
 	if *id == "" {
 		log.Fatal("-id is required")
@@ -70,35 +74,14 @@ func runNode(args []string) {
 
 	persister, err := raft.NewFilePersister(filepath.Join(*dataDir, *id))
 	must(err)
-	applyCh := make(chan raft.ApplyMsg, 256)
-	cfg := raft.Config{
-		ID:        *id,
-		Peers:     peerIDs,
-		Transport: raft.NewHTTPTransport(peers),
-		Persister: persister,
-		ApplyCh:   applyCh,
-	}
+	var logf func(string, ...any)
 	if *verbose {
-		cfg.Logf = log.Printf
+		logf = log.Printf
 	}
-	r, err := raft.New(cfg)
+	nd, err := startNode(nodeOptions{ID: *id, Addrs: addrs, Persister: persister, SnapshotEvery: *snapEvery, Logf: logf})
 	must(err)
-	store := kv.New()
-	store.Attach(r)
-	stop := make(chan struct{})
-	go store.Run(applyCh, stop)
 
-	s := &nodeServer{id: *id, raft: r, store: store, addrs: addrs}
-	mux := http.NewServeMux()
-	raft.RegisterHTTP(mux, r)
-	mux.HandleFunc("GET /status", s.status)
-	mux.HandleFunc("GET /kv", s.list)
-	mux.HandleFunc("GET /kv/{key}", s.get)
-	mux.HandleFunc("PUT /kv/{key}", buffered(s.put))
-	mux.HandleFunc("DELETE /kv/{key}", s.del)
-	mux.HandleFunc("POST /kv/{key}/cas", buffered(s.cas))
-
-	srv := &http.Server{Addr: *addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: *addr, Handler: nd.mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		log.Printf("node %s listening on %s (peers: %v)", *id, *addr, peerIDs)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -113,8 +96,59 @@ func runNode(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
-	r.Stop()
-	close(stop)
+	nd.stop()
+}
+
+type nodeOptions struct {
+	ID            string
+	Addrs         map[string]string // every member's base URL, including this node's
+	Persister     raft.Persister
+	SnapshotEvery uint64
+	Logf          func(string, ...any)
+}
+
+// startNode starts the Raft node and KV store and returns the HTTP handler
+// for both the Raft RPCs and the client API. Call stop to shut it down.
+func startNode(o nodeOptions) (*nodeServer, error) {
+	peers := map[string]string{}
+	var peerIDs []string
+	for id, url := range o.Addrs {
+		if id != o.ID {
+			peers[id] = url
+			peerIDs = append(peerIDs, id)
+		}
+	}
+	applyCh := make(chan raft.ApplyMsg, 256)
+	r, err := raft.New(raft.Config{
+		ID:          o.ID,
+		Peers:       peerIDs,
+		Transport:   raft.NewHTTPTransport(peers),
+		Persister:   o.Persister,
+		ApplyCh:     applyCh,
+		PreVote:     true,
+		CheckQuorum: true,
+		Logf:        o.Logf,
+	})
+	if err != nil {
+		return nil, err
+	}
+	store := kv.New(kv.Options{SnapshotEvery: o.SnapshotEvery})
+	store.Attach(r)
+	done := make(chan struct{})
+	go store.Run(applyCh, done)
+
+	s := &nodeServer{id: o.ID, raft: r, store: store, addrs: o.Addrs}
+	s.stop = func() { r.Stop(); close(done) }
+	mux := http.NewServeMux()
+	raft.RegisterHTTP(mux, r)
+	mux.HandleFunc("GET /status", s.status)
+	mux.HandleFunc("GET /kv", s.list)
+	mux.HandleFunc("GET /kv/{key}", s.get)
+	mux.HandleFunc("PUT /kv/{key}", buffered(s.put))
+	mux.HandleFunc("DELETE /kv/{key}", s.del)
+	mux.HandleFunc("POST /kv/{key}/cas", buffered(s.cas))
+	s.mux = mux
+	return s, nil
 }
 
 func (s *nodeServer) status(w http.ResponseWriter, _ *http.Request) {
@@ -153,7 +187,7 @@ func (s *nodeServer) put(w http.ResponseWriter, req *http.Request) {
 	}
 	ctx, cancel := reqCtx(req)
 	defer cancel()
-	res, err := s.store.Put(ctx, req.PathValue("key"), string(body))
+	res, err := s.store.Submit(ctx, withSession(req, kv.Command{Op: kv.OpPut, Key: req.PathValue("key"), Value: string(body)}))
 	if s.handleErr(w, req, err) {
 		return
 	}
@@ -163,7 +197,7 @@ func (s *nodeServer) put(w http.ResponseWriter, req *http.Request) {
 func (s *nodeServer) del(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := reqCtx(req)
 	defer cancel()
-	res, err := s.store.Delete(ctx, req.PathValue("key"))
+	res, err := s.store.Submit(ctx, withSession(req, kv.Command{Op: kv.OpDelete, Key: req.PathValue("key")}))
 	if s.handleErr(w, req, err) {
 		return
 	}
@@ -181,7 +215,7 @@ func (s *nodeServer) cas(w http.ResponseWriter, req *http.Request) {
 	}
 	ctx, cancel := reqCtx(req)
 	defer cancel()
-	res, err := s.store.CAS(ctx, req.PathValue("key"), body.Expected, body.Value)
+	res, err := s.store.Submit(ctx, withSession(req, kv.Command{Op: kv.OpCAS, Key: req.PathValue("key"), Expected: body.Expected, Value: body.Value}))
 	if s.handleErr(w, req, err) {
 		return
 	}
@@ -190,6 +224,18 @@ func (s *nodeServer) cas(w http.ResponseWriter, req *http.Request) {
 		code = http.StatusConflict
 	}
 	writeJSON(w, code, res)
+}
+
+// withSession attaches the optional client session from the Raftkv-Client
+// and Raftkv-Seq headers. A client that sends them can retry a write after a
+// timeout without risk of applying it twice.
+func withSession(req *http.Request, cmd kv.Command) kv.Command {
+	if id := req.Header.Get("Raftkv-Client"); id != "" {
+		if seq, err := strconv.ParseUint(req.Header.Get("Raftkv-Seq"), 10, 64); err == nil {
+			cmd.ClientID, cmd.Seq = id, seq
+		}
+	}
+	return cmd
 }
 
 // handleErr writes an error response, transparently forwarding to the leader

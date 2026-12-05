@@ -3,7 +3,6 @@ package cluster
 import (
 	"context"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -87,11 +86,14 @@ func TestCASAndDelete(t *testing.T) {
 	}
 }
 
-// TestCounterUnderFailures: several clients increment a counter with CAS
-// while the leader is repeatedly crashed. Every acknowledged increment must be
-// reflected exactly once in the final value — a lost or doubled write would
-// show up as a mismatch.
-func TestCounterUnderFailures(t *testing.T) {
+// TestCounterExactlyOnce: several clients increment a counter with GET + CAS
+// while the leader is repeatedly crashed. Each client has a session and
+// retries a request until it gets an answer, so the final value must equal
+// the number of successful increments exactly: not one lost, not one applied
+// twice. (Without sessions, a retried CAS whose first attempt had actually
+// committed would be reported as failed, and the test could only check a
+// range.)
+func TestCounterExactlyOnce(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
@@ -102,38 +104,41 @@ func TestCounterUnderFailures(t *testing.T) {
 		t.Fatal(r)
 	}
 
-	var acked, ambiguous atomic.Int64
+	var acked, unanswered, duplicates atomic.Int64
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for w := 0; w < 4; w++ {
 		wg.Add(1)
-		go func() {
+		go func(w int) {
 			defer wg.Done()
+			cl := c.NewClient("worker-" + strconv.Itoa(w))
 			for {
 				select {
 				case <-stop:
 					return
 				default:
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				g := c.Do(ctx, OpRequest{Op: "get", Key: "ctr"})
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				g := cl.Do(ctx, OpRequest{Op: "get", Key: "ctr"})
 				if g.Error != "" {
 					cancel()
 					continue
 				}
 				n, _ := strconv.Atoi(g.Value)
 				cur := g.Value
-				r := c.Do(ctx, OpRequest{Op: "cas", Key: "ctr", Expected: &cur, Value: strconv.Itoa(n + 1)})
+				r := cl.Do(ctx, OpRequest{Op: "cas", Key: "ctr", Expected: &cur, Value: strconv.Itoa(n + 1)})
 				cancel()
-				if r.Error == "" && r.OK {
+				switch {
+				case r.Error != "":
+					unanswered.Add(1)
+				case r.OK:
 					acked.Add(1)
-				} else if r.Error != "" && !strings.Contains(r.Error, "not the leader") && !strings.Contains(r.Error, "leadership lost") {
-					// Timeout or crash mid-request: the write may or may not
-					// have committed (the classic "unknown outcome").
-					ambiguous.Add(1)
+				}
+				if r.Duplicate {
+					duplicates.Add(1)
 				}
 			}
-		}()
+		}(w)
 	}
 
 	for i := 0; i < 4; i++ {
@@ -148,8 +153,12 @@ func TestCounterUnderFailures(t *testing.T) {
 
 	g := do(t, c, OpRequest{Op: "get", Key: "ctr"})
 	got, _ := strconv.Atoi(g.Value)
-	if int64(got) < acked.Load() || int64(got) > acked.Load()+ambiguous.Load() {
-		t.Fatalf("counter = %d, acknowledged = %d, ambiguous = %d", got, acked.Load(), ambiguous.Load())
+	if unanswered.Load() > 0 {
+		t.Fatalf("%d requests never got an answer in 10s", unanswered.Load())
 	}
-	t.Logf("counter=%d acked=%d ambiguous=%d after 4 leader crashes", got, acked.Load(), ambiguous.Load())
+	if int64(got) != acked.Load() {
+		t.Fatalf("counter = %d, acknowledged increments = %d", got, acked.Load())
+	}
+	t.Logf("counter=%d acked=%d (%d retries answered from the session table) after 4 leader crashes",
+		got, acked.Load(), duplicates.Load())
 }

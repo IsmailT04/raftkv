@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -15,8 +16,9 @@ import (
 	"github.com/ismailt04/raftkv/raft"
 )
 
-// Timings controls how fast the cluster runs. The demo uses slow timings so
-// that elections and replication are visible to a human.
+// Timings controls how fast the cluster runs (and how often nodes compact
+// their logs). The demo uses slow timings so that elections and replication
+// are visible to a human.
 type Timings struct {
 	Heartbeat   time.Duration
 	ElectionMin time.Duration
@@ -24,18 +26,23 @@ type Timings struct {
 	RPCTimeout  time.Duration
 	NetMin      time.Duration
 	NetMax      time.Duration
+	// SnapshotEvery is how many applied entries a node keeps in its log
+	// before snapshotting its state machine (0 = never).
+	SnapshotEvery uint64
 }
 
 // Fast is close to production LAN timings.
 var Fast = Timings{
 	Heartbeat: 50 * time.Millisecond, ElectionMin: 300 * time.Millisecond, ElectionMax: 600 * time.Millisecond,
 	RPCTimeout: 150 * time.Millisecond, NetMin: 1 * time.Millisecond, NetMax: 5 * time.Millisecond,
+	SnapshotEvery: 64,
 }
 
 // Visual slows everything down roughly 15x so messages can be watched.
 var Visual = Timings{
 	Heartbeat: 900 * time.Millisecond, ElectionMin: 3000 * time.Millisecond, ElectionMax: 5000 * time.Millisecond,
 	RPCTimeout: 1600 * time.Millisecond, NetMin: 250 * time.Millisecond, NetMax: 450 * time.Millisecond,
+	SnapshotEvery: 10, // small, so compaction is visible in the log matrix
 }
 
 type node struct {
@@ -88,7 +95,7 @@ func (c *Cluster) startLocked(id string) error {
 		}
 	}
 	applyCh := make(chan raft.ApplyMsg, 128)
-	store := kv.New()
+	store := kv.New(kv.Options{SnapshotEvery: c.timings.SnapshotEvery})
 	r, err := raft.New(raft.Config{
 		ID:                 id,
 		Peers:              peers,
@@ -96,6 +103,8 @@ func (c *Cluster) startLocked(id string) error {
 		ElectionTimeoutMin: c.timings.ElectionMin,
 		ElectionTimeoutMax: c.timings.ElectionMax,
 		RPCTimeout:         c.timings.RPCTimeout,
+		PreVote:            true,
+		CheckQuorum:        true,
 		Transport:          c.net.Endpoint(id),
 		Persister:          nd.persist,
 		ApplyCh:            applyCh,
@@ -239,6 +248,10 @@ type OpRequest struct {
 	Value    string  `json:"value,omitempty"`
 	Expected *string `json:"expected,omitempty"`
 	Node     string  `json:"node,omitempty"` // empty = follow leader redirects
+
+	// Optional session, set by Client, that makes retried writes safe.
+	ClientID string `json:"clientId,omitempty"`
+	Seq      uint64 `json:"seq,omitempty"`
 }
 
 type OpResponse struct {
@@ -250,28 +263,46 @@ type OpResponse struct {
 	Node     string   `json:"node"` // node that served the request
 	Hops     []string `json:"hops"` // nodes tried, in order
 	Error    string   `json:"error,omitempty"`
-	TookMs   int64    `json:"tookMs"`
+	// Duplicate: a retry found the write already applied, and returned the
+	// original result instead of applying it again.
+	Duplicate bool  `json:"duplicate,omitempty"`
+	TookMs    int64 `json:"tookMs"`
 }
 
 // Do executes op. Without a target node it behaves like a smart client:
 // start anywhere and follow "not leader" redirects.
 func (c *Cluster) Do(ctx context.Context, op OpRequest) OpResponse {
 	start := time.Now()
-	resp := c.do(ctx, op)
+	resp := c.do(ctx, op, "")
 	resp.TookMs = time.Since(start).Milliseconds()
 	return resp
 }
 
-func (c *Cluster) do(ctx context.Context, op OpRequest) OpResponse {
-	var resp OpResponse
+func validate(op OpRequest) string {
 	if op.Key == "" {
-		resp.Error = "key is required"
+		return "key is required"
+	}
+	switch op.Op {
+	case "get", "put", "delete", "cas":
+		return ""
+	}
+	return fmt.Sprintf("unknown op %q", op.Op)
+}
+
+// do runs op. Following redirects, it starts at startAt (or the first live node).
+func (c *Cluster) do(ctx context.Context, op OpRequest, startAt string) OpResponse {
+	var resp OpResponse
+	if msg := validate(op); msg != "" {
+		resp.Error = msg
 		return resp
 	}
 	target := op.Node
 	follow := target == ""
 	if follow {
-		target = c.firstUp()
+		target = startAt
+		if store, up := c.storeOf(target); store == nil || !up {
+			target = c.firstUp()
+		}
 	}
 	for attempt := 0; attempt < 10; attempt++ {
 		if target == "" {
@@ -306,6 +337,13 @@ func (c *Cluster) do(ctx context.Context, op OpRequest) OpResponse {
 				}
 				target = c.nextUp(target)
 			}
+		case errors.Is(err, kv.ErrLostLeadership) && follow:
+			// The write definitely did not happen (another entry took its
+			// slot), so trying again on the new leader is always safe.
+			resp.Error = err.Error()
+			if sleep(ctx, c.timings.Heartbeat) != nil {
+				return resp
+			}
 		default:
 			resp.Error = err.Error()
 			return resp
@@ -328,23 +366,66 @@ func (c *Cluster) exec(ctx context.Context, s *kv.Store, op OpRequest, resp *OpR
 		resp.OK, resp.Found, resp.Value, resp.Index = true, true, v, idx
 		return nil
 	case "put", "delete", "cas":
-		var r kv.Result
-		var err error
-		switch op.Op {
-		case "put":
-			r, err = s.Put(ctx, op.Key, op.Value)
-		case "delete":
-			r, err = s.Delete(ctx, op.Key)
-		default:
-			r, err = s.CAS(ctx, op.Key, op.Expected, op.Value)
-		}
+		r, err := s.Submit(ctx, kv.Command{
+			Op: kv.Op(op.Op), Key: op.Key, Value: op.Value, Expected: op.Expected,
+			ClientID: op.ClientID, Seq: op.Seq,
+		})
 		if err != nil {
 			return err
 		}
-		resp.OK, resp.Found, resp.Previous, resp.Index = r.OK, r.Existed, r.Previous, r.Index
+		resp.OK, resp.Found, resp.Previous, resp.Index, resp.Duplicate = r.OK, r.Existed, r.Previous, r.Index, r.Duplicate
 		return nil
 	}
 	return fmt.Errorf("unknown op %q", op.Op)
+}
+
+// Client is a smart client with a session. Each write gets the next sequence
+// number, and the client retries it (with the same number) until it gets an
+// answer or ctx ends. The store's session table makes the retries harmless,
+// so every acknowledged write took effect exactly once.
+// A Client sends one request at a time; it is not safe for concurrent use.
+// Each attempt starts at a random node, like a client behind a load
+// balancer, so requests also reach nodes that wrongly believe they lead.
+type Client struct {
+	c   *Cluster
+	id  string
+	seq uint64
+	rng *rand.Rand
+}
+
+// NewClient returns a client with its own session. id must be unique.
+func (c *Cluster) NewClient(id string) *Client {
+	return &Client{c: c, id: id, rng: rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(len(id))))}
+}
+
+func (cl *Client) Do(ctx context.Context, op OpRequest) OpResponse {
+	start := time.Now()
+	if op.Op != "get" {
+		cl.seq++
+		op.ClientID, op.Seq = cl.id, cl.seq
+	}
+	var resp OpResponse
+	if msg := validate(op); msg != "" {
+		resp.Error = msg
+		return resp
+	}
+	var hops []string
+	for {
+		attempt, cancel := context.WithTimeout(ctx, cl.c.timings.ElectionMax)
+		ids := cl.c.IDs()
+		resp = cl.c.do(attempt, op, ids[cl.rng.Intn(len(ids))])
+		cancel()
+		hops = append(hops, resp.Hops...)
+		if resp.Error == "" || ctx.Err() != nil {
+			break
+		}
+		if sleep(ctx, cl.c.timings.Heartbeat) != nil {
+			break
+		}
+	}
+	resp.Hops = hops
+	resp.TookMs = time.Since(start).Milliseconds()
+	return resp
 }
 
 func (c *Cluster) storeOf(id string) (*kv.Store, bool) {
