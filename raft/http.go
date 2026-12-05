@@ -16,7 +16,12 @@ type HTTPTransport struct {
 }
 
 func NewHTTPTransport(peers map[string]string) *HTTPTransport {
-	return &HTTPTransport{Peers: peers, Client: &http.Client{Timeout: 2 * time.Second}}
+	// Keep enough idle connections per peer that concurrent RPCs reuse
+	// them; the default of 2 makes busy leaders open (and time out on) new
+	// TCP connections for every heartbeat.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 64
+	return &HTTPTransport{Peers: peers, Client: &http.Client{Timeout: 2 * time.Second, Transport: tr}}
 }
 
 func (t *HTTPTransport) RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error) {
@@ -27,6 +32,11 @@ func (t *HTTPTransport) RequestVote(ctx context.Context, peer string, args *Requ
 func (t *HTTPTransport) AppendEntries(ctx context.Context, peer string, args *AppendEntriesArgs) (*AppendEntriesReply, error) {
 	var reply AppendEntriesReply
 	return &reply, t.post(ctx, peer, "/raft/append", args, &reply)
+}
+
+func (t *HTTPTransport) InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	var reply InstallSnapshotReply
+	return &reply, t.post(ctx, peer, "/raft/snapshot", args, &reply)
 }
 
 func (t *HTTPTransport) post(ctx context.Context, peer, path string, in, out any) error {
@@ -72,6 +82,15 @@ func RegisterHTTP(mux *http.ServeMux, h Handler) {
 			return
 		}
 		reply, err := h.AppendEntries(&args)
+		writeRPC(w, reply, err)
+	})
+	mux.HandleFunc("POST /raft/snapshot", func(w http.ResponseWriter, req *http.Request) {
+		var args InstallSnapshotArgs
+		if err := json.NewDecoder(req.Body).Decode(&args); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		reply, err := h.InstallSnapshot(&args)
 		writeRPC(w, reply, err)
 	})
 }

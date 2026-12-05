@@ -15,6 +15,7 @@ var ErrUnreachable = errors.New("raft: peer unreachable")
 type Handler interface {
 	RequestVote(*RequestVoteArgs) (*RequestVoteReply, error)
 	AppendEntries(*AppendEntriesArgs) (*AppendEntriesReply, error)
+	InstallSnapshot(*InstallSnapshotArgs) (*InstallSnapshotReply, error)
 }
 
 // RPCEvent describes one RPC on the simulated network (used by the visualizer).
@@ -22,7 +23,7 @@ type RPCEvent struct {
 	Seq       uint64 `json:"seq"`
 	From      string `json:"from"`
 	To        string `json:"to"`
-	Kind      string `json:"kind"` // "vote" | "append" | "heartbeat"
+	Kind      string `json:"kind"` // "vote" | "prevote" | "append" | "heartbeat" | "snapshot"
 	Term      uint64 `json:"term"`
 	Entries   int    `json:"entries,omitempty"`
 	Dropped   bool   `json:"dropped,omitempty"`
@@ -230,7 +231,11 @@ type localEndpoint struct {
 }
 
 func (e *localEndpoint) RequestVote(ctx context.Context, peer string, args *RequestVoteArgs) (*RequestVoteReply, error) {
-	return call(ctx, e.net, e.from, peer, "vote", args.Term, 0,
+	kind := "vote"
+	if args.PreVote {
+		kind = "prevote"
+	}
+	return call(ctx, e.net, e.from, peer, kind, args.Term, 0,
 		func(h Handler) (*RequestVoteReply, error) { return h.RequestVote(args) },
 		func(r *RequestVoteReply) bool { return r.VoteGranted })
 }
@@ -243,4 +248,10 @@ func (e *localEndpoint) AppendEntries(ctx context.Context, peer string, args *Ap
 	return call(ctx, e.net, e.from, peer, kind, args.Term, len(args.Entries),
 		func(h Handler) (*AppendEntriesReply, error) { return h.AppendEntries(args) },
 		func(r *AppendEntriesReply) bool { return r.Success })
+}
+
+func (e *localEndpoint) InstallSnapshot(ctx context.Context, peer string, args *InstallSnapshotArgs) (*InstallSnapshotReply, error) {
+	return call(ctx, e.net, e.from, peer, "snapshot", args.Term, 0,
+		func(h Handler) (*InstallSnapshotReply, error) { return h.InstallSnapshot(args) },
+		func(r *InstallSnapshotReply) bool { return r.Term == args.Term })
 }
