@@ -36,11 +36,14 @@
     <svg id="svg" viewBox="0 0 600 560" role="img" aria-label="Cluster diagram"></svg>
     <div class="legend">
       <span><i style="background:var(--leader)"></i>leader</span>
+      <span><i style="background:var(--precandidate)"></i>pre-candidate</span>
       <span><i style="background:var(--candidate)"></i>candidate</span>
       <span><i style="background:var(--follower)"></i>follower</span>
+      <span><i style="background:var(--prevote)"></i>PreVote</span>
       <span><i style="background:var(--vote)"></i>RequestVote</span>
       <span><i style="background:var(--append)"></i>AppendEntries</span>
       <span><i style="background:var(--heartbeat)"></i>heartbeat</span>
+      <span><i style="background:var(--snapshot)"></i>InstallSnapshot</span>
       <span><i style="background:var(--bad)"></i>dropped</span>
       <span style="margin-left:auto">ring = election timeout · click a node</span>
     </div>
@@ -95,7 +98,7 @@
   </div>
 
   <section class="panel" id="logs">
-    <h2>Replicated logs <span class="spacer"></span><span style="text-transform:none;letter-spacing:0;font-weight:400">colour = term · dashed = not yet committed · underline = leader no-op</span></h2>
+    <h2>Replicated logs <span class="spacer"></span><span style="text-transform:none;letter-spacing:0;font-weight:400">colour = term · dashed = not yet committed · underline = leader no-op · striped = compacted into a snapshot</span></h2>
     <div class="log-wrap"><table class="log-table" id="logTable"></table></div>
     <h2 style="border-top:1px solid var(--line)">What just happened</h2>
     <ul id="feed"></ul>

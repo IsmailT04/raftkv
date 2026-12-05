@@ -79,9 +79,10 @@ const nodeEls = {};       // id -> { g, ring, body, label, sub, role }
 let layout = {};          // id -> {x, y}
 
 const COLORS = {
-  leader: cssVar("--leader"), candidate: cssVar("--candidate"), follower: cssVar("--follower"),
-  down: cssVar("--down"), vote: cssVar("--vote"), append: cssVar("--append"),
-  heartbeat: cssVar("--heartbeat"), ok: cssVar("--ok"), bad: cssVar("--bad"),
+  leader: cssVar("--leader"), candidate: cssVar("--candidate"), "pre-candidate": cssVar("--precandidate"),
+  follower: cssVar("--follower"), down: cssVar("--down"), vote: cssVar("--vote"), prevote: cssVar("--prevote"),
+  append: cssVar("--append"), heartbeat: cssVar("--heartbeat"), snapshot: cssVar("--snapshot"),
+  ok: cssVar("--ok"), bad: cssVar("--bad"),
 };
 function cssVar(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
 
@@ -171,7 +172,7 @@ function renderNodes() {
       frac = Math.min(1, left / maxTimeout);
     }
     if (n.up && role === "leader") frac = 1;
-    e.ring.setAttribute("stroke", role === "leader" ? COLORS.leader : role === "candidate" ? COLORS.candidate : COLORS.follower);
+    e.ring.setAttribute("stroke", COLORS[role] || COLORS.follower);
     e.ring.setAttribute("stroke-dasharray", `${(frac * circ).toFixed(1)} ${circ}`);
     e.ring.setAttribute("opacity", role === "leader" ? 0.25 : 0.9);
   }
@@ -227,7 +228,9 @@ function onEvents(evs) {
   for (const e of fresh) {
     const dur = Math.max(180, e.latencyMs || 200);
     const color = e.dropped ? COLORS.bad : COLORS[e.kind] || COLORS.heartbeat;
-    const r = e.kind === "heartbeat" ? 3.5 : e.kind === "append" ? 5.5 + Math.min(4, e.entries) : 5;
+    const r = e.kind === "heartbeat" ? 3.5 : e.kind === "append" ? 5.5 + Math.min(4, e.entries) : e.kind === "snapshot" ? 9 : 5;
+    if (e.kind === "snapshot" && !e.dropped)
+      say(`<b>${e.from}</b> sent its snapshot to <b>${e.to}</b>: the entries ${e.to} is missing were already compacted out of the leader's log.`, true);
     launch(e.from, e.to, color, dur, r, {
       dropped: e.dropped,
       then: e.dropped ? null : () => launch(e.to, e.from, e.ok ? COLORS.ok : COLORS.bad, dur, 2.8),
@@ -261,6 +264,7 @@ function renderCard() {
       <dt>voted for</dt><dd>${n.votedFor || "-"}</dd>
       <dt>knows leader</dt><dd>${n.leaderId || "-"}</dd>
       <dt>log</dt><dd>last index ${n.lastLogIndex} (term ${n.lastLogTerm})</dd>
+      <dt>snapshot</dt><dd>${n.snapshotIndex ? `entries ≤ ${n.snapshotIndex} · ${n.snapshotBytes} bytes` : "none yet"}</dd>
       <dt>commit / applied</dt><dd>${n.commitIndex} / ${n.lastApplied}</dd>
       ${role === "leader" ? `<dt>matchIndex</dt><dd>${match}</dd>` : ""}
       ${n.up && role !== "leader" ? `<dt>election in</dt><dd>${Math.max(0, n.electionDeadlineMs)} ms</dd>` : ""}
@@ -269,7 +273,7 @@ function renderCard() {
       ? (data.length
         ? `<table class="data-table">${data.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join("")}</table>`
         : '<p class="empty" style="margin-top:10px">State machine is empty.</p>')
-      : '<p class="empty" style="margin-top:10px">Crashed: the in-memory KV map is gone. Term, vote and log survive on "disk" and are replayed on restart.</p>'}
+      : '<p class="empty" style="margin-top:10px">Crashed: the in-memory KV map is gone. Term, vote, log and snapshot survive on "disk"; on restart the snapshot is loaded and the log after it replayed.</p>'}
   `;
 }
 
@@ -282,10 +286,14 @@ function esc(s) {
 function renderLogs() {
   if (!view) return;
   let lo = Infinity, hi = 0;
-  for (const n of view.nodes) for (const e of n.logTail) { lo = Math.min(lo, e.index); hi = Math.max(hi, e.index); }
+  for (const n of view.nodes) {
+    for (const e of n.logTail) { lo = Math.min(lo, e.index); hi = Math.max(hi, e.index); }
+    if (n.snapshotIndex) { lo = Math.min(lo, n.snapshotIndex); hi = Math.max(hi, n.snapshotIndex); }
+  }
   const table = $("logTable");
   if (hi === 0) { table.innerHTML = '<tr><td class="empty">empty logs</td></tr>'; return; }
-  lo = Math.max(lo, hi - 23);
+  // Always show a full window, so compacted entries appear as striped cells.
+  lo = Math.max(1, hi - 23);
   let html = '<tr><th class="rowhead"></th>';
   for (let i = lo; i <= hi; i++) html += `<th>${i}</th>`;
   html += "</tr>";
@@ -294,6 +302,10 @@ function renderLogs() {
     html += `<tr class="${n.up ? "" : "down"}"><th class="rowhead">${n.id}${n.up && n.role === "leader" ? " ★" : ""}</th>`;
     for (let i = lo; i <= hi; i++) {
       const e = byIdx[i];
+      if (!e && i <= n.snapshotIndex) {
+        html += `<td class="log-cell snap" title="compacted: entries ≤ ${n.snapshotIndex} live in the snapshot">${i === n.snapshotIndex ? "S" : ""}</td>`;
+        continue;
+      }
       if (!e) { html += '<td class="log-cell blank"></td>'; continue; }
       const committed = i <= n.commitIndex;
       const c = termColor(e.term);
@@ -323,20 +335,27 @@ function narrate(prev, cur) {
   for (const n of cur.nodes) {
     const o = p[n.id];
     if (!o) continue;
-    if (o.up && !n.up) say(`<b>${n.id}</b> crashed. Its log, term and vote are persisted; its KV map is lost.`);
+    if (o.up && !n.up) say(`<b>${n.id}</b> crashed. Its log, term, vote and snapshot are persisted; its in-memory KV map is lost.`);
     if (!o.up && n.up) say(`<b>${n.id}</b> restarted from disk at term ${n.term} and will catch up from the leader.`);
+    if (n.up && n.role === "pre-candidate" && o.role !== "pre-candidate")
+      say(`<b>${n.id}</b> timed out waiting for a heartbeat. Before raising its term it asks the others whether it could win (PreVote).`, true);
     if (n.up && n.role === "candidate" && (o.role !== "candidate" || o.term !== n.term))
-      say(`<b>${n.id}</b> timed out waiting for a heartbeat and started an election for term ${n.term}.`);
+      say(`<b>${n.id}</b> won the pre-vote and started a real election for term ${n.term}.`);
     if (n.up && n.role === "leader" && (o.role !== "leader" || o.term !== n.term))
       say(`<b>${n.id}</b> won a majority of votes and is now leader for term ${n.term}. It appends a no-op to commit earlier entries.`);
     if (n.up && o.up && o.role === "leader" && n.role === "follower")
-      say(`<b>${n.id}</b> saw a higher term (${n.term}) and stepped down to follower.`);
+      say(n.term > o.term
+        ? `<b>${n.id}</b> saw a higher term (${n.term}) and stepped down to follower.`
+        : `<b>${n.id}</b> has not heard from a majority for a whole election timeout, so it stepped down on its own (CheckQuorum). It stops serving reads and writes instead of acting as a stale leader.`);
+    if (!saidSnapshot && n.up && o.up && o.snapshotIndex === 0 && n.snapshotIndex > 0 && (saidSnapshot = true))
+      say(`<b>${n.id}</b> took its first snapshot: log entries up to ${n.snapshotIndex} are replaced by a copy of the KV map, so the log stays short.`, true);
   }
   const g1 = JSON.stringify(prev.nodes.map((n) => n.group)), g2 = JSON.stringify(cur.nodes.map((n) => n.group));
   if (g1 !== g2) say(cur.nodes.some((n) => n.group) ? "The network is now partitioned. Only the side with a majority can elect a leader and commit." : "The network healed. Nodes on the minority side will adopt the majority's log.");
 }
 
 let lastSay = "";
+let saidSnapshot = false;
 function say(html, quiet) {
   if (quiet && html === lastSay) return;
   lastSay = html;
@@ -425,6 +444,7 @@ function wire() {
     lastSeq = 0; view = null; layout = {};
     messages.splice(0).forEach((m) => m.dot.remove());
     $("history").innerHTML = "";
+    saidSnapshot = false;
     say("Cluster reset. Every node starts as a follower in term 0.");
   };
   $("op").onchange = () => {
